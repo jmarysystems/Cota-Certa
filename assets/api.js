@@ -31,7 +31,10 @@ export const emailDoLogin = (doc) => `${soDigitos(doc)}@${LOGIN_DOMAIN}`;
 export async function entrar(documentoOuEmail, senha) {
   const entrada = String(documentoOuEmail ?? '').trim();
   // Aceita CPF/CNPJ (vira <digitos>@dominio) ou um e-mail completo.
-  const email = entrada.includes('@') ? entrada.toLowerCase() : emailDoLogin(entrada);
+  // Exceção única autorizada: JOSIANE entra pelo nome (sem CPF).
+  const email = entrada.toUpperCase() === 'JOSIANE'
+    ? `josiane@${LOGIN_DOMAIN}`
+    : entrada.includes('@') ? entrada.toLowerCase() : emailDoLogin(entrada);
   const { data, error } = await sb.auth.signInWithPassword({
     email,
     password: senha,
