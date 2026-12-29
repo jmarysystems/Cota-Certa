@@ -15,6 +15,118 @@ function prazoPadrao() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T18:00`;
 }
 
+
+// Colunas de apoio da tela interna: estoque, venda média, Curva A e último
+// custo do fornecedor (mesma raiz de CNPJ, ex.: 63 + 1192 J SLEIMAN/DAG).
+async function carregarColunasItens(cot, itens, envios) {
+  const mapa = new Map();
+  const skus = [...new Set(itens.map((i) => String(i.sku || '').trim()).filter(Boolean))];
+  if (!skus.length) return mapa;
+  const emLotes = async (consulta) => {
+    const saida = [];
+    for (let i = 0; i < skus.length; i += 150) {
+      const { data, error } = await consulta(skus.slice(i, i + 150));
+      if (error) throw new Error(error.message);
+      saida.push(...(data || []));
+    }
+    return saida;
+  };
+  const produtos = await emLotes((lote) => sb.from('produtos').select('id, sku').in('sku', lote));
+  const idPorSku = new Map(produtos.map((p) => [String(p.sku), p.id]));
+  const ids = produtos.map((p) => p.id);
+  const emLotesIds = async (consulta) => {
+    const saida = [];
+    for (let i = 0; i < ids.length; i += 150) {
+      const { data, error } = await consulta(ids.slice(i, i + 150));
+      if (error) throw new Error(error.message);
+      saida.push(...(data || []));
+    }
+    return saida;
+  };
+  // Últimos 3 meses fechados (exclui o mês atual).
+  const hoje = new Date();
+  const meses = [];
+  for (let k = 3; k >= 1; k--) {
+    const d = new Date(hoje.getFullYear(), hoje.getMonth() - k, 1);
+    meses.push({ ano: d.getFullYear(), mes: d.getMonth() + 1, dias: new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate() });
+  }
+  const diasPeriodo = meses.reduce((s, m) => s + m.dias, 0);
+  const [ppe, vendas, curva] = await Promise.all([
+    cot.estabelecimento_id && ids.length
+      ? emLotesIds((lote) => sb.from('produto_por_estabelecimento').select('produto_id, estoque').eq('loja_id', cot.estabelecimento_id).in('produto_id', lote))
+      : Promise.resolve([]),
+    cot.estabelecimento_id && ids.length
+      ? emLotesIds((lote) => sb.from('produto_vendas_mensais').select('produto_id, ano, mes, quantidade').eq('loja_id', cot.estabelecimento_id).in('produto_id', lote).in('ano', [...new Set(meses.map((m) => m.ano))]).in('mes', meses.map((m) => m.mes)))
+      : Promise.resolve([]),
+    emLotes((lote) => sb.from('curva_a_holding_geral').select('sku').in('sku', lote)),
+  ]);
+  const estoquePorId = new Map(ppe.map((r) => [r.produto_id, r.estoque]));
+  const vendaPorId = new Map();
+  const mesesValidos = new Set(meses.map((m) => `${m.ano}-${m.mes}`));
+  for (const v of vendas) {
+    if (!mesesValidos.has(`${v.ano}-${v.mes}`)) continue;
+    vendaPorId.set(v.produto_id, (vendaPorId.get(v.produto_id) || 0) + Number(v.quantidade || 0));
+  }
+  const curvaSet = new Set(curva.map((c) => String(c.sku)));
+  // Fornecedor de referência: envio mais recente; senão o código gravado na cotação.
+  let codigos = [];
+  let rotuloFornecedor = '';
+  const envio = envios && envios.length ? envios[envios.length - 1] : null;
+  let fornecedor = null;
+  if (envio && envio.fornecedor_id) {
+    const { data } = await sb.from('fornecedores').select('codigo_fornecedor, razao_social, cnpj_cpf').eq('id', envio.fornecedor_id).maybeSingle();
+    fornecedor = data;
+  }
+  if (!fornecedor && cot.fornecedor) {
+    const codigo = String(cot.fornecedor).trim().match(/^(\d+)/);
+    if (codigo) {
+      const { data } = await sb.from('fornecedores').select('codigo_fornecedor, razao_social, cnpj_cpf').eq('codigo_fornecedor', Number(codigo[1])).maybeSingle();
+      fornecedor = data;
+      if (!fornecedor) codigos = [Number(codigo[1])];
+    }
+  }
+  if (fornecedor) {
+    rotuloFornecedor = `${fornecedor.codigo_fornecedor} ${fornecedor.razao_social || ''}`.trim();
+    const raiz = String(fornecedor.cnpj_cpf || '').replace(/\D/g, '').slice(0, 8);
+    codigos = [Number(fornecedor.codigo_fornecedor)];
+    if (raiz.length === 8) {
+      const { data } = await sb.from('fornecedores').select('codigo_fornecedor, cnpj_cpf').ilike('cnpj_cpf', `${raiz}%`);
+      for (const f of data || []) {
+        if (String(f.cnpj_cpf || '').replace(/\D/g, '').startsWith(raiz)) codigos.push(Number(f.codigo_fornecedor));
+      }
+      codigos = [...new Set(codigos)];
+    }
+  }
+  let entradas = [];
+  if (codigos.length) {
+    entradas = await emLotes((lote) => sb.from('preco_analises')
+      .select('sku, data, loja, loja_id, cod_fornecedor, custo_atual')
+      .in('sku', lote).in('cod_fornecedor', codigos)
+      .order('data', { ascending: false }).limit(1000));
+  }
+  const lojaCotacao = { 'b7a4f02e-581b-4e60-9beb-917b9cf7f94c': '01', 'd51d158a-d7c3-4212-a151-95162e36db43': '02', '42ad3c3e-ea4b-4eaa-8a46-86caa79e5a0f': '03', 'e7b34df9-e875-416b-af68-3d63ef3302f2': '04' }[cot.estabelecimento_id] || '';
+  const ultimoCusto = new Map();
+  for (const e of entradas) {
+    const sku = String(e.sku);
+    const atual = ultimoCusto.get(sku);
+    const mesmaLoja = e.loja_id ? e.loja_id === cot.estabelecimento_id : (String(e.loja || '').match(/\d+/) || [''])[0].padStart(2, '0') === lojaCotacao;
+    if (!atual || (mesmaLoja && !atual.mesmaLoja)) ultimoCusto.set(sku, { ...e, mesmaLoja });
+  }
+  for (const sku of skus) {
+    const pid = idPorSku.get(sku);
+    mapa.set(sku, {
+      estoque: pid ? estoquePorId.get(pid) : null,
+      vendaMedia: pid && vendaPorId.has(pid) ? vendaPorId.get(pid) / diasPeriodo : (pid ? 0 : null),
+      curvaA: curvaSet.has(sku),
+      ultimoCusto: ultimoCusto.get(sku) || null,
+    });
+  }
+  mapa.rotuloFornecedor = rotuloFornecedor;
+  mapa.codigosFornecedor = codigos;
+  mapa.meses = meses;
+  return mapa;
+}
+
 export async function lista(raiz, ctx) {
   ctx.setTitulo('Cotações');
   const cots = await listar('cotacoes', { ordem: 'criado_em', asc: false });
@@ -127,6 +239,11 @@ export async function detalhe(raiz, ctx) {
   });
 
   const editavel = ctx.admin && cot.status === 'rascunho';
+  const podeEditarQtd = ctx.admin && ['rascunho', 'finalizada'].includes(cot.status);
+  let colunasItens = new Map();
+  let erroColunas = '';
+  try { colunasItens = await carregarColunasItens(cot, itens, envios); }
+  catch (erro) { erroColunas = erro.message; }
   const pendentes = envios.filter((e) => e.status !== 'respondido');
 
   const acoesAdmin = ctx.admin ? `
@@ -155,19 +272,26 @@ export async function detalhe(raiz, ctx) {
       : '');
 
   const tabelaItens = itens.length ? `
+    ${erroColunas ? `<p class="sub">Não foi possível carregar estoque/venda média/Curva A/último custo: ${ui.esc(erroColunas)}</p>` : ''}
+    <p class="sub">Venda média/dia dos últimos 3 meses fechados${colunasItens.meses ? ` (${colunasItens.meses.map((m) => `${String(m.mes).padStart(2, '0')}/${m.ano}`).join(', ')})` : ''}. Último custo do fornecedor${colunasItens.rotuloFornecedor ? ` ${ui.esc(colunasItens.rotuloFornecedor)}` : ''}${colunasItens.codigosFornecedor && colunasItens.codigosFornecedor.length > 1 ? ` (mesma raiz de CNPJ: códigos ${colunasItens.codigosFornecedor.join(', ')})` : ''}, preferindo esta loja.${podeEditarQtd ? ' Edite a quantidade no campo Qtd. e saia do campo para salvar.' : ''}</p>
     <div class="tabela-rolagem"><table>
-      <thead><tr><th>#</th><th>SKU</th><th>EAN</th><th>Descrição</th><th class="num">Qtd.</th><th>Un.</th>${editavel ? '<th></th>' : ''}</tr></thead>
+      <thead><tr><th>#</th><th>SKU</th><th>EAN</th><th>Descrição</th><th class="num">Estoque atual</th><th class="num">Venda média/dia</th><th>Curva A</th><th class="num">Último custo deste fornecedor</th><th class="num">Qtd.</th><th>Un.</th>${editavel ? '<th></th>' : ''}</tr></thead>
       <tbody>
-        ${itens.map((i) => `<tr>
+        ${itens.map((i) => { const c = colunasItens.get(String(i.sku || '').trim()) || {}; const uc = c.ultimoCusto; return `<tr>
           <td>${ui.esc(i.ordem)}</td>
           <td class="mono">${ui.esc(i.sku || '—')}</td>
           <td class="mono">${ui.esc(eanDoMapa(eans, i.sku))}</td>
           <td>${ui.esc(i.descricao)}</td>
-          <td class="num">${ui.num(i.quantidade)}</td>
+          <td class="num">${c.estoque == null ? '—' : ui.num(c.estoque)}</td>
+          <td class="num">${c.vendaMedia == null ? '—' : ui.num(c.vendaMedia)}</td>
+          <td>${c.curvaA ? ui.badge('Sim', 'verde') : ui.badge('Não', 'cinza')}</td>
+          <td class="num">${uc ? `${ui.brl(uc.custo_atual)}<br><span class="sub">${ui.dataBR(uc.data)} · forn. ${ui.esc(uc.cod_fornecedor)}${uc.mesmaLoja ? '' : ' · outra loja'}</span>` : '—'}</td>
+          <td class="num">${podeEditarQtd ? `<input type="number" min="0.0001" step="any" value="${ui.esc(i.quantidade)}" data-editar-qtd="${ui.esc(i.id)}" style="width:90px;text-align:right" aria-label="Quantidade do SKU ${ui.esc(i.sku || '')}">` : ui.num(i.quantidade)}</td>
           <td>${ui.esc(i.unidade)}</td>
           ${editavel ? `<td class="acoes"><button type="button" class="botao-pequeno botao-perigo" data-remover-item="${ui.esc(i.id)}">Remover</button></td>` : ''}
-        </tr>`).join('')}
+        </tr>`; }).join('')}
       </tbody>
+      <tfoot><tr><th colspan="8">Total</th><th class="num" id="total-qtd-itens">${ui.num(itens.reduce((s, i) => s + Number(i.quantidade || 0), 0))}</th><th></th>${editavel ? '<th></th>' : ''}</tr></tfoot>
     </table></div>` : ui.vazio('Nenhum item nesta cotação.');
 
   const linhasFunil = funil.map((f) => `
@@ -285,6 +409,27 @@ export async function detalhe(raiz, ctx) {
 
   if (botao('#btn-item')) botao('#btn-item').addEventListener('click', () => modalNovoItem(cot, ctx));
   if (botao('#btn-importar')) botao('#btn-importar').addEventListener('click', () => modalImportarLista(cot, ctx));
+
+  for (const campo of raiz.querySelectorAll('[data-editar-qtd]')) {
+    campo.addEventListener('change', async () => {
+      const quantidade = Number(String(campo.value).replace(',', '.'));
+      if (!Number.isFinite(quantidade) || quantidade <= 0) {
+        ui.toast('Quantidade inválida: informe um valor maior que zero.', 'erro');
+        ctx.recarregar();
+        return;
+      }
+      campo.disabled = true;
+      try {
+        await atualizar('cotacao_itens', campo.dataset.editarQtd, { quantidade });
+        const item = itens.find((i) => i.id === campo.dataset.editarQtd);
+        if (item) item.quantidade = quantidade;
+        const total = raiz.querySelector('#total-qtd-itens');
+        if (total) total.textContent = ui.num(itens.reduce((s, i) => s + Number(i.quantidade || 0), 0));
+        ui.toast('Quantidade atualizada.');
+      } catch (erro) { ui.toast(erro.message, 'erro'); ctx.recarregar(); }
+      finally { campo.disabled = false; }
+    });
+  }
 
   for (const b of raiz.querySelectorAll('[data-remover-item]')) {
     b.addEventListener('click', async () => {
