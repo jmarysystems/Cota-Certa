@@ -33,6 +33,22 @@ async function iniciar() {
 
   const { cotacao, fornecedor, itens, ja_respondido } = dados;
 
+  // Colunas de apoio: estoque atual, venda média/dia, Curva A e último
+  // custo deste fornecedor. Se a função ainda não existir no banco, a tela
+  // abre do mesmo jeito, com "—" nessas colunas.
+  let colunas = null;
+  try {
+    colunas = await rpc('fn_cotacao_publica_colunas', { p_token: token });
+  } catch (_) {
+    colunas = null;
+  }
+  const extraPorItem = new Map(
+    (colunas?.itens || []).map((c) => [String(c.cotacao_item_id), c]));
+  const periodoVenda = colunas?.periodo_venda;
+  const notaPeriodo = periodoVenda
+    ? ` Venda média/dia = média diária de ${ui.dataBR(periodoVenda.inicio)} a ${ui.dataBR(periodoVenda.fim)} na loja.`
+    : '';
+
   if (ja_respondido) {
     return tela(`A cotação ${cotacao.codigo} já foi respondida por ${fornecedor?.nome || 'este fornecedor'}. Obrigado!`, 'ok');
   }
@@ -43,7 +59,7 @@ async function iniciar() {
 
   app.innerHTML = `
     <div class="tela-login" style="display:block;padding:32px 16px">
-      <div style="max-width:860px;margin:0 auto">
+      <div style="max-width:1180px;margin:0 auto">
         <div class="cartao">
           <div class="marca"><span class="marca-icone">◫</span>Cotação</div>
           <h1>${ui.esc(cotacao.titulo || 'Pedido de cotação')}</h1>
@@ -58,21 +74,31 @@ async function iniciar() {
         <form id="form-resposta">
           <div class="cartao">
             <h2>Itens para cotar</h2>
-            <p class="sub">Preencha o valor unitário de cada item. Desmarque o que não puder fornecer.</p>
+            <p class="sub">Preencha o valor unitário de cada item. Desmarque o que não puder fornecer.${ui.esc(notaPeriodo)}</p>
             <div class="tabela-rolagem">
               <table>
                 <thead>
                   <tr>
                     <th>Fornecer</th><th>SKU</th><th>Descrição</th>
+                    <th class="num">Estoque atual</th><th class="num">Venda média/dia</th>
+                    <th>Curva A</th><th class="num">Último custo deste fornecedor</th>
                     <th class="num">Qtd.</th><th>Un.</th><th class="num">Valor unit. (R$)</th><th class="num">Subtotal</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${itens.map((i, idx) => `
+                  ${itens.map((i, idx) => {
+                    const c = extraPorItem.get(String(i.cotacao_item_id)) || {};
+                    const detalheCusto = c.ultimo_custo_fornecedor == null ? ''
+                      : `<div class="sub">${ui.dataBR(c.ultimo_custo_data)}${c.ultimo_custo_mesma_loja === false ? ' · outra loja' : ''}</div>`;
+                    return `
                     <tr data-linha="${idx}">
                       <td><input type="checkbox" class="disponivel" checked data-index="${idx}"></td>
                       <td class="mono">${ui.esc(i.sku || '—')}</td>
                       <td>${ui.esc(i.descricao)}</td>
+                      <td class="num">${ui.num(c.estoque_atual)}</td>
+                      <td class="num">${ui.num(c.venda_media_dia)}</td>
+                      <td>${c.curva_a == null ? '—' : (c.curva_a ? 'Sim' : 'Não')}</td>
+                      <td class="num">${ui.brl(c.ultimo_custo_fornecedor)}${detalheCusto}</td>
                       <td class="num">${ui.num(i.quantidade)}</td>
                       <td>${ui.esc(i.unidade)}</td>
                       <td class="num" style="min-width:130px">
@@ -80,10 +106,11 @@ async function iniciar() {
                                data-qtd="${ui.esc(i.quantidade)}" placeholder="0,00">
                       </td>
                       <td class="num subtotal" data-index="${idx}">—</td>
-                    </tr>`).join('')}
+                    </tr>`;
+                  }).join('')}
                 </tbody>
                 <tfoot>
-                  <tr><th colspan="6">Total</th><th class="num" id="total">R$ 0,00</th></tr>
+                  <tr><th colspan="10">Total</th><th class="num" id="total">R$ 0,00</th></tr>
                 </tfoot>
               </table>
             </div>
