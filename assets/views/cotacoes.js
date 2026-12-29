@@ -1,5 +1,5 @@
 // Cotações: lista, criação, detalhe com itens, envio, resultado, aprovação e pedidos.
-import { listar, buscar, criar, atualizar, excluir, rpc, mapaEan, eanDoMapa } from '../api.js';
+import { sb, listar, buscar, criar, atualizar, excluir, rpc, mapaEan, eanDoMapa } from '../api.js?v=20261229a';
 import { interpretarResposta, paraNumero } from '../parse-resposta.js';
 import * as ui from '../ui.js';
 
@@ -418,8 +418,32 @@ async function modalImportarLista(cot, ctx) {
   });
 }
 
+
+// Busca de fornecedor no envio: código, CNPJ/CPF e descrição (sem acento).
+const normalizaBusca = (s) => String(s ?? '').toLowerCase().normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '').trim();
+const soDigitosBusca = (s) => String(s ?? '').replace(/\D/g, '');
+
+// Todos os fornecedores ativos, paginando: a lista passa de 4 mil e uma
+// consulta só devolve as primeiras 1.000 linhas.
+async function listarFornecedoresAtivos() {
+  const todos = [];
+  const pagina = 1000;
+  for (let inicio = 0; ; inicio += pagina) {
+    const { data, error } = await sb.from('fornecedores')
+      .select('id, codigo_fornecedor, cnpj_cpf, razao_social, nome_fantasia, contato_nome, email, whatsapp')
+      .eq('ativo', true)
+      .order('razao_social')
+      .range(inicio, inicio + pagina - 1);
+    if (error) throw new Error(error.message);
+    todos.push(...(data || []));
+    if (!data || data.length < pagina) break;
+  }
+  return todos;
+}
+
 async function modalEnvio(cot, ctx) {
-  const forns = await listar('fornecedores', { eq: { ativo: true }, ordem: 'razao_social' });
+  const forns = await listarFornecedoresAtivos();
   if (!forns.length) {
     ui.toast('Cadastre fornecedores antes de enviar.', 'erro');
     return;
@@ -440,17 +464,27 @@ async function modalEnvio(cot, ctx) {
         </label>
         <div id="cobertura" class="sub" style="align-self:end"></div>
       </div>
+      <div class="grade grade-3" style="margin-bottom:8px">
+        <label class="campo">
+          <span>Código</span>
+          <input id="busca-codigo" inputmode="numeric" placeholder="Código exato" autocomplete="off">
+        </label>
+        <label class="campo">
+          <span>CNPJ/CPF</span>
+          <input id="busca-cnpj" inputmode="numeric" placeholder="Só números ou formatado" autocomplete="off">
+        </label>
+        <label class="campo">
+          <span>Descrição</span>
+          <input id="busca-descricao" placeholder="Razão social ou nome fantasia" autocomplete="off">
+        </label>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px">
+        <span id="resultado-busca" class="sub"></span>
+        <button type="button" class="botao-pequeno" id="limpar-busca">Limpar pesquisa</button>
+      </div>
       <div class="tabela-rolagem"><table>
-        <thead><tr><th></th><th>Fornecedor</th><th>Contato</th><th>E-mail</th><th>WhatsApp</th></tr></thead>
-        <tbody>
-          ${forns.map((f) => `<tr>
-            <td><input type="checkbox" name="forn" value="${ui.esc(f.id)}"></td>
-            <td>${ui.esc(f.razao_social)}</td>
-            <td>${ui.esc(f.contato_nome || '—')}</td>
-            <td>${ui.esc(f.email || '—')}</td>
-            <td>${ui.esc(f.whatsapp || '—')}</td>
-          </tr>`).join('')}
-        </tbody>
+        <thead><tr><th></th><th>Código</th><th>Fornecedor</th><th>CNPJ/CPF</th><th>Contato</th><th>E-mail</th><th>WhatsApp</th></tr></thead>
+        <tbody id="lista-fornecedores"></tbody>
       </table></div>
       <div class="grade grade-2" style="margin-top:14px">
         ${ui.campoSelect('Canal', 'canal', [
@@ -467,6 +501,74 @@ async function modalEnvio(cot, ctx) {
 
   corpo.querySelector('#fechar-modal').addEventListener('click', fechar);
 
+  // Seleção guardada fora da tabela: filtrar não desmarca quem já foi marcado.
+  const selecionados = new Set();
+  const buscaCodigo = corpo.querySelector('#busca-codigo');
+  const buscaCnpj = corpo.querySelector('#busca-cnpj');
+  const buscaDescricao = corpo.querySelector('#busca-descricao');
+  const listaFornecedores = corpo.querySelector('#lista-fornecedores');
+  const resultadoBusca = corpo.querySelector('#resultado-busca');
+
+  const filtrados = () => {
+    const codigo = buscaCodigo.value.trim().replace(/^0+(?=\d)/, '');
+    const cnpj = soDigitosBusca(buscaCnpj.value);
+    const termos = normalizaBusca(buscaDescricao.value).split(/[\s%]+/).filter(Boolean);
+    return forns.filter((f) => {
+      if (codigo && String(f.codigo_fornecedor ?? '').trim().replace(/^0+(?=\d)/, '') !== codigo) return false;
+      if (cnpj && !soDigitosBusca(f.cnpj_cpf).includes(cnpj)) return false;
+      if (termos.length) {
+        const descricao = normalizaBusca(`${f.razao_social || ''} ${f.nome_fantasia || ''}`);
+        if (!termos.every((termo) => descricao.includes(termo))) return false;
+      }
+      return true;
+    });
+  };
+
+  let totalEncontrados = 0;
+  let totalMostrados = 0;
+  const atualizarResultado = () => {
+    resultadoBusca.textContent = `${totalEncontrados} fornecedor(es) encontrado(s) de ${forns.length}`
+      + (totalEncontrados > totalMostrados ? ` — mostrando os primeiros ${totalMostrados}, refine a pesquisa.` : '.')
+      + (selecionados.size ? ` ${selecionados.size} selecionado(s).` : '');
+  };
+
+  const desenharFornecedores = () => {
+    const lista = filtrados();
+    totalEncontrados = lista.length;
+    const mostrar = lista.slice(0, 200);
+    listaFornecedores.innerHTML = mostrar.length ? mostrar.map((f) => `<tr>
+            <td><input type="checkbox" name="forn" value="${ui.esc(f.id)}"${selecionados.has(f.id) ? ' checked' : ''}></td>
+            <td class="mono">${ui.esc(f.codigo_fornecedor || '—')}</td>
+            <td>${ui.esc(f.razao_social)}${f.nome_fantasia && f.nome_fantasia !== f.razao_social ? `<div class="sub">${ui.esc(f.nome_fantasia)}</div>` : ''}</td>
+            <td class="mono">${ui.esc(f.cnpj_cpf || '—')}</td>
+            <td>${ui.esc(f.contato_nome || '—')}</td>
+            <td>${ui.esc(f.email || '—')}</td>
+            <td>${ui.esc(f.whatsapp || '—')}</td>
+          </tr>`).join('')
+      : '<tr><td colspan="7">Nenhum fornecedor encontrado para esta pesquisa.</td></tr>';
+    totalMostrados = mostrar.length;
+    atualizarResultado();
+    for (const cb of listaFornecedores.querySelectorAll('input[name="forn"]')) {
+      cb.addEventListener('change', () => {
+        if (cb.checked) selecionados.add(cb.value);
+        else selecionados.delete(cb.value);
+        atualizarResultado();
+      });
+    }
+  };
+
+  for (const campo of [buscaCodigo, buscaCnpj, buscaDescricao]) {
+    campo.addEventListener('input', desenharFornecedores);
+  }
+  corpo.querySelector('#limpar-busca').addEventListener('click', () => {
+    buscaCodigo.value = '';
+    buscaCnpj.value = '';
+    buscaDescricao.value = '';
+    desenharFornecedores();
+    buscaCodigo.focus();
+  });
+  desenharFornecedores();
+
   const origem = corpo.querySelector('#origem');
   const cobertura = corpo.querySelector('#cobertura');
 
@@ -478,8 +580,9 @@ async function modalEnvio(cot, ctx) {
     cobertura.textContent = 'Consultando a tabela de vínculos…';
     try {
       const res = await rpc('fn_fornecedores_da_cotacao', { p_cotacao_id: cot.id });
-      const ids = new Set((res.fornecedores || []).map((f) => f.fornecedor_id));
-      for (const cb of corpo.querySelectorAll('input[name="forn"]')) cb.checked = ids.has(cb.value);
+      selecionados.clear();
+      for (const f of res.fornecedores || []) selecionados.add(f.fornecedor_id);
+      desenharFornecedores();
 
       const semFornecedor = res.itens_sem_fornecedor || [];
       const comFornecedor = (res.total_itens || 0) - semFornecedor.length;
@@ -498,7 +601,7 @@ async function modalEnvio(cot, ctx) {
   });
 
   corpo.querySelector('#preparar').addEventListener('click', async (ev) => {
-    const marcados = [...corpo.querySelectorAll('input[name="forn"]:checked')].map((i) => i.value);
+    const marcados = [...selecionados];
     const canal = corpo.querySelector('select[name="canal"]').value;
     if (!marcados.length) return ui.toast('Selecione ao menos um fornecedor.', 'erro');
 
