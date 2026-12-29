@@ -1,5 +1,5 @@
 // Cotações: lista, criação, detalhe com itens, envio, resultado, aprovação e pedidos.
-import { sb, listar, buscar, criar, atualizar, excluir, rpc, mapaEan, eanDoMapa } from '../api.js?v=20261229b';
+import { sb, listar, buscar, criar, atualizar, excluir, rpc, mapaEan, eanDoMapa } from '../api.js?v=20261229e';
 import { interpretarResposta, paraNumero } from '../parse-resposta.js';
 import * as ui from '../ui.js';
 
@@ -229,6 +229,20 @@ export async function detalhe(raiz, ctx) {
   });
   const funil = await listar('vw_cotacao_fornecedor_status', { eq: { cotacao_id: id } });
   const ranking = await listar('vw_resultado_cotacao', { eq: { cotacao_id: id } });
+  // Quantidade sugerida pelo fornecedor (coluna criada pelo SQL
+  // cotacao-quantidade-sugerida.sql). Se a coluna ainda não existir,
+  // o detalhe abre do mesmo jeito, com "—" nessa coluna.
+  const sugeridaPorRespostaItem = new Map();
+  try {
+    const idsResposta = [...new Set(ranking.map((r) => r.resposta_item_id).filter(Boolean))];
+    for (let i = 0; i < idsResposta.length; i += 150) {
+      const { data, error } = await sb.from('cotacao_respostas_itens')
+        .select('id, quantidade_sugerida')
+        .in('id', idsResposta.slice(i, i + 150));
+      if (error) throw new Error(error.message);
+      for (const r of data || []) sugeridaPorRespostaItem.set(String(r.id), r.quantidade_sugerida);
+    }
+  } catch (_) { /* coluna ainda não criada: segue sem ela */ }
   const aprovadas = await listar('cotacoes_aprovadas', {
     eq: { cotacao_id: id },
     select: '*, fornecedores(razao_social)',
@@ -316,12 +330,13 @@ export async function detalhe(raiz, ctx) {
       <h3>${ui.esc(item.sku || '')} ${ui.esc(item.descricao)}</h3>
       <p class="sub">Quantidade: ${ui.num(item.quantidade)} ${ui.esc(item.unidade)}</p>
       <div class="tabela-rolagem"><table>
-        <thead><tr><th>Pos.</th><th>Fornecedor</th><th class="num">Valor unit.</th><th class="num">Total</th></tr></thead>
+        <thead><tr><th>Pos.</th><th>Fornecedor</th><th class="num">Valor unit.</th><th class="num">Quantidade sugerida</th><th class="num">Total</th></tr></thead>
         <tbody>${ofertas.map((o) => `
           <tr class="${o.posicao === 1 ? 'vencedor' : ''}">
             <td class="${o.posicao === 1 ? 'pos-1' : ''}">${ui.esc(o.posicao)}º</td>
             <td>${ui.esc(o.fornecedor || '—')}</td>
             <td class="num">${ui.brl(o.valor_unitario)}</td>
+            <td class="num">${sugeridaPorRespostaItem.get(String(o.resposta_item_id)) == null ? '—' : ui.num(sugeridaPorRespostaItem.get(String(o.resposta_item_id)))}</td>
             <td class="num">${ui.brl(o.valor_total)}</td>
           </tr>`).join('')}
         </tbody>
