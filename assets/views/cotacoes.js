@@ -1,5 +1,5 @@
 // Cotações: lista, criação, detalhe com itens, envio, resultado, aprovação e pedidos.
-import { sb, listar, buscar, criar, atualizar, excluir, rpc, mapaEan, eanDoMapa } from '../api.js?v=20261229a';
+import { sb, listar, buscar, criar, atualizar, excluir, rpc, mapaEan, eanDoMapa } from '../api.js?v=20261229b';
 import { interpretarResposta, paraNumero } from '../parse-resposta.js';
 import * as ui from '../ui.js';
 
@@ -439,6 +439,43 @@ async function listarFornecedoresAtivos() {
     todos.push(...(data || []));
     if (!data || data.length < pagina) break;
   }
+  // Contato de envio: o WhatsApp do vendedor fica em fornecedor_contatos
+  // (cargo VENDEDOR), não em fornecedores.whatsapp — sem isto o envio por
+  // WhatsApp caía em "sem número" mesmo com vendedor salvo (ex.: 63 Cintia).
+  // Com mais de um vendedor, não escolhe sozinho: mostra os nomes e deixa
+  // o link para copiar, para não mandar para o vendedor errado.
+  try {
+    const contatos = [];
+    for (let inicio = 0; ; inicio += pagina) {
+      const { data, error } = await sb.from('fornecedor_contatos')
+        .select('fornecedor_id, cargo, nome, whatsapp, email')
+        .eq('cargo', 'VENDEDOR')
+        .order('criado_em')
+        .range(inicio, inicio + pagina - 1);
+      if (error) throw new Error(error.message);
+      contatos.push(...(data || []));
+      if (!data || data.length < pagina) break;
+    }
+    const porFornecedor = new Map();
+    for (const c of contatos) {
+      if (!porFornecedor.has(c.fornecedor_id)) porFornecedor.set(c.fornecedor_id, []);
+      porFornecedor.get(c.fornecedor_id).push(c);
+    }
+    for (const f of todos) {
+      const vendedores = porFornecedor.get(f.id) || [];
+      f.vendedores = vendedores;
+      if (vendedores.length === 1) {
+        const v = vendedores[0];
+        if (!String(f.contato_nome || '').trim()) f.contato_nome = v.nome || '';
+        if (!String(f.whatsapp || '').trim()) f.whatsapp = v.whatsapp || '';
+        if (!String(f.email || '').trim()) f.email = v.email || '';
+      } else if (vendedores.length > 1 && !String(f.contato_nome || '').trim()) {
+        f.contato_nome = `${vendedores.map((v) => v.nome).filter(Boolean).join(' / ')} (${vendedores.length} vendedores)`;
+      }
+    }
+  } catch (_) {
+    // Sem acesso aos contatos, segue com os dados de fornecedores.
+  }
   return todos;
 }
 
@@ -453,7 +490,7 @@ async function modalEnvio(cot, ctx) {
     titulo: `Enviar ${cot.codigo}`,
     largura: '760px',
     corpo: `
-      <p class="sub">Marque os fornecedores e o canal. O sistema gera um link único de resposta para cada um e registra o envio.</p>
+      <p class="sub">Marque os fornecedores e o canal. Ao clicar em <strong>Preparar envios</strong>, o sistema gera para cada fornecedor um link único da página HTML de preenchimento da cotação (resposta.html, publicada no GitHub) e registra o envio. No canal WhatsApp, o botão abre a conversa do vendedor já com a mensagem e o link.</p>
       <div class="grade grade-2" style="margin-bottom:14px">
         <label class="campo">
           <span>Como escolher os fornecedores</span>
@@ -624,15 +661,21 @@ async function modalEnvio(cot, ctx) {
       });
 
       const selecionados = envios.filter((e) => marcados.includes(e.fornecedor_id));
+      // Dados de contato mesclados com o vendedor (fornecedor_contatos):
+      // é daqui que sai o número do WhatsApp e o nome da saudação.
+      const fornPorId = new Map(forns.map((f) => [f.id, f]));
+      const dadosForn = (e) => fornPorId.get(e.fornecedor_id) || e.fornecedores || {};
       const mensagem = (e) => {
+        const f = dadosForn(e);
         const link = ui.linkPublico(e.token);
         return [
-          `Olá${e.fornecedores?.contato_nome ? ` ${e.fornecedores.contato_nome}` : ''}!`,
+          `Olá${f.contato_nome ? ` ${f.contato_nome}` : ''}!`,
           'Segue cotação do sistema Cota-Certa da JMarySystems.',
           '',
           `Cotação ${cot.codigo}${cot.titulo ? ` — ${cot.titulo}` : ''}.`,
           cot.prazo_resposta ? `Prazo para resposta: ${ui.dataHoraBR(cot.prazo_resposta)}.` : '',
-          `Responda pelo link: ${link}`,
+          'Preencha a cotação neste link:',
+          link,
           '',
           'Qualquer dúvida, é só contactar por email ou whatsapp.',
         ].filter(Boolean).join('\n');
@@ -644,28 +687,33 @@ async function modalEnvio(cot, ctx) {
           <thead><tr><th>Fornecedor</th><th>Link de resposta</th><th>Abrir canal</th></tr></thead>
           <tbody>
             ${selecionados.map((e) => {
+              const f = dadosForn(e);
               const texto = mensagem(e);
-              const wa = ui.linkWhatsapp(e.fornecedores?.whatsapp, texto);
-              const em = ui.linkEmail(e.fornecedores?.email, `Cotação ${cot.codigo}`, texto);
-              const gm = ui.linkGmail(e.fornecedores?.email, `Cotação ${cot.codigo}`, texto);
-              const ol = ui.linkOutlook(e.fornecedores?.email, `Cotação ${cot.codigo}`, texto);
+              const link = ui.linkPublico(e.token);
+              const wa = ui.linkWhatsapp(f.whatsapp, texto);
+              const em = ui.linkEmail(f.email, `Cotação ${cot.codigo}`, texto);
+              const gm = ui.linkGmail(f.email, `Cotação ${cot.codigo}`, texto);
+              const ol = ui.linkOutlook(f.email, `Cotação ${cot.codigo}`, texto);
+              const rotuloForn = [f.codigo_fornecedor, f.razao_social || e.fornecedores?.razao_social]
+                .filter(Boolean).join(' ');
               return `<tr>
-                <td>${ui.esc(e.fornecedores?.razao_social || '—')}</td>
-                <td><button type="button" class="botao-pequeno" data-copiar="${ui.esc(ui.linkPublico(e.token))}">Copiar link</button></td>
+                <td>${ui.esc(rotuloForn || '—')}${f.contato_nome ? `<div class="sub">${ui.esc(f.contato_nome)}${canal === 'whatsapp' && f.whatsapp ? ` · ${ui.esc(f.whatsapp)}` : ''}</div>` : ''}</td>
+                <td><a href="${ui.esc(link)}" target="_blank" rel="noopener" style="word-break:break-all">${ui.esc(link)}</a>
+                    <div style="margin-top:6px"><button type="button" class="botao-pequeno" data-copiar="${ui.esc(link)}">Copiar link</button></div></td>
                 <td class="linha-acoes">
                   ${canal === 'whatsapp'
-                    ? (wa ? `<a class="botao botao-pequeno" target="_blank" rel="noopener" href="${ui.esc(wa)}">WhatsApp</a>` : '<span class="sub">sem número</span>')
-                    : (e.fornecedores?.email
+                    ? (wa ? `<a class="botao botao-pequeno botao-primario" target="_blank" rel="noopener" href="${ui.esc(wa)}">Enviar pelo WhatsApp</a>` : '<span class="sub">sem número — copie o link e envie</span>')
+                    : (f.email
                       ? `<a class="botao botao-pequeno botao-primario" target="_blank" rel="noopener" href="${ui.esc(gm)}">Gmail</a>
                          <a class="botao botao-pequeno" target="_blank" rel="noopener" href="${ui.esc(ol)}">Outlook</a>
                          <a class="botao botao-pequeno" target="_blank" rel="noopener" href="${ui.esc(em)}">Outro</a>`
-                      : '<span class="sub">sem e-mail</span>')}
+                      : '<span class="sub">sem e-mail — copie o link e envie</span>')}
                 </td>
               </tr>`;
             }).join('')}
           </tbody>
         </table></div>
-        <p class="sub">Clique em cada botão para abrir o aplicativo de e-mail/WhatsApp já com a mensagem. O status fica como <em>enviado</em> e vira <em>lido</em> quando o fornecedor abre o link.</p>`;
+        <p class="sub">Clique em <strong>Enviar pelo WhatsApp</strong> para abrir a conversa do vendedor já com a mensagem e o link HTML de preenchimento — é só enviar. O fornecedor preenche os valores na página e a resposta volta para esta cotação. O status fica como <em>enviado</em> e vira <em>lido</em> quando o fornecedor abre o link.</p>`;
 
       for (const b of corpo.querySelectorAll('[data-copiar]')) {
         b.addEventListener('click', async () => {
