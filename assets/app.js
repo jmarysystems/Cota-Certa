@@ -1,8 +1,8 @@
 // Shell da aplicação: login, layout e roteamento por perfil.
-import { sb, sair, perfilAtual, sessao, minhasPermissoes } from './api.js?v=20261229a';
+import { sb, sair, perfilAtual, sessao, minhasPermissoes } from './api.js?v=20261229b';
 import { NOME_SISTEMA } from './config.js';
 import * as ui from './ui.js';
-import * as cotacoes from './views/cotacoes.js?v=20261229a';
+import * as cotacoes from './views/cotacoes.js?v=20261229b';
 import * as cadastros from './views/cadastros.js';
 import * as usuarios from './views/usuarios.js';
 import * as pedidos from './views/pedidos.js';
