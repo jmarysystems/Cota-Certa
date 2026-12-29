@@ -59,7 +59,7 @@ async function iniciar() {
 
   app.innerHTML = `
     <div class="tela-login" style="display:block;padding:32px 16px">
-      <div style="max-width:1180px;margin:0 auto">
+      <div style="max-width:1320px;margin:0 auto">
         <div class="cartao">
           <div class="marca"><span class="marca-icone">◫</span>Cotação</div>
           <h1>${ui.esc(cotacao.titulo || 'Pedido de cotação')}</h1>
@@ -74,7 +74,7 @@ async function iniciar() {
         <form id="form-resposta">
           <div class="cartao">
             <h2>Itens para cotar</h2>
-            <p class="sub">Preencha o valor unitário de cada item. Desmarque o que não puder fornecer.${ui.esc(notaPeriodo)}</p>
+            <p class="sub">Preencha o valor unitário de cada item e, se quiser, a quantidade sugerida. Desmarque o que não puder fornecer.${ui.esc(notaPeriodo)}</p>
             <div class="tabela-rolagem">
               <table>
                 <thead>
@@ -82,7 +82,7 @@ async function iniciar() {
                     <th>Fornecer</th><th>SKU</th><th>Descrição</th>
                     <th class="num">Estoque atual</th><th class="num">Venda média/dia</th>
                     <th>Curva A</th><th class="num">Último custo deste fornecedor</th>
-                    <th class="num">Qtd.</th><th>Un.</th><th class="num">Valor unit. (R$)</th><th class="num">Subtotal</th>
+                    <th class="num">Qtd.</th><th>Un.</th><th class="num">Valor unit. (R$)</th><th class="num">Quantidade sugerida</th><th class="num">Subtotal</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -105,12 +105,16 @@ async function iniciar() {
                         <input type="text" inputmode="decimal" class="valor" data-index="${idx}"
                                data-qtd="${ui.esc(i.quantidade)}" placeholder="0,00">
                       </td>
+                      <td class="num" style="min-width:150px">
+                        <input type="text" inputmode="decimal" class="qtd-sugerida" data-index="${idx}"
+                               placeholder="Opcional" aria-label="Quantidade sugerida de ${ui.esc(i.descricao)}">
+                      </td>
                       <td class="num subtotal" data-index="${idx}">—</td>
                     </tr>`;
                   }).join('')}
                 </tbody>
                 <tfoot>
-                  <tr><th colspan="10">Total</th><th class="num" id="total">R$ 0,00</th></tr>
+                  <tr><th colspan="11">Total</th><th class="num" id="total">R$ 0,00</th></tr>
                 </tfoot>
               </table>
             </div>
@@ -171,6 +175,14 @@ async function iniciar() {
         return ui.toast(`Informe o valor do item "${item.descricao}".`, 'erro');
       }
 
+      const campoSugerida = linha.querySelector('.qtd-sugerida');
+      const textoSugerida = campoSugerida.value.trim();
+      const quantidadeSugerida = textoSugerida ? numeroDoCampo(textoSugerida) : null;
+      if (disponivel && textoSugerida && !(quantidadeSugerida > 0)) {
+        campoSugerida.focus();
+        return ui.toast(`Informe uma quantidade sugerida válida para o item "${item.descricao}", ou deixe o campo em branco.`, 'erro');
+      }
+
       lista.push({
         cotacao_item_id: item.cotacao_item_id,
         sku: item.sku,
@@ -178,6 +190,7 @@ async function iniciar() {
         quantidade: Number(item.quantidade),
         unidade: item.unidade,
         valor_unitario: valor,
+        quantidade_sugerida: disponivel ? quantidadeSugerida : null,
         disponivel,
       });
     }
